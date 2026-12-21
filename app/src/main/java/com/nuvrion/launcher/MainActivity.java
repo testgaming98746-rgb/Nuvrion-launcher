@@ -7,6 +7,7 @@ import android.view.Gravity;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.ProgressBar;
 import android.widget.Toast;
 import android.os.Handler;
 import android.os.Looper;
@@ -33,6 +34,7 @@ public class MainActivity extends Activity {
 
     private TextView status;
     private Button downloadButton;
+    private ProgressBar progressBar;
 
     private final ExecutorService executor =
         Executors.newSingleThreadExecutor();
@@ -74,20 +76,21 @@ public class MainActivity extends Activity {
         status.setTextColor(Color.LTGRAY);
         status.setGravity(Gravity.CENTER);
 
-        downloadButton = new Button(this);
-        downloadButton.setText("PREPARE VERSION");
+        progressBar = new ProgressBar(this, null,
+            android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
 
+        downloadButton = new Button(this);
+        downloadButton.setText("DOWNLOAD GAME FILES");
         downloadButton.setOnClickListener(v -> prepareVersion());
 
         Button playButton = new Button(this);
         playButton.setText("PLAY");
-
         playButton.setOnClickListener(v ->
-            Toast.makeText(
-                this,
+            Toast.makeText(this,
                 "Minecraft engine is not installed yet.",
-                Toast.LENGTH_SHORT
-            ).show()
+                Toast.LENGTH_SHORT).show()
         );
 
         root.addView(title);
@@ -102,155 +105,239 @@ public class MainActivity extends Activity {
             );
 
         params.topMargin = 28;
+        root.addView(progressBar, params);
         root.addView(downloadButton, params);
-
-        params = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        params.topMargin = 12;
-
         root.addView(playButton, params);
 
         setContentView(root);
     }
 
     private void prepareVersion() {
-
         downloadButton.setEnabled(false);
-        downloadButton.setText("PLEASE WAIT...");
-        status.setText("Fetching official Minecraft metadata...");
+        progressBar.setProgress(0);
+        updateStatus("Preparing Minecraft " + VERSION + "...");
 
         executor.execute(() -> {
-
             try {
-                byte[] manifestBytes = fetch(MANIFEST_URL);
-
                 JSONObject manifest =
-                    new JSONObject(new String(manifestBytes, "UTF-8"));
+                    new JSONObject(new String(
+                        fetch(MANIFEST_URL), "UTF-8"));
 
                 JSONArray versions = manifest.getJSONArray("versions");
-
-                String versionUrl = null;
-                String expectedSha1 = null;
+                JSONObject selected = null;
 
                 for (int i = 0; i < versions.length(); i++) {
-
                     JSONObject item = versions.getJSONObject(i);
 
-                    if (VERSION.equals(item.optString("id"))
-                        && "release".equals(item.optString("type"))) {
-
-                        versionUrl = item.getString("url");
-                        expectedSha1 = item.optString("sha1");
+                    if (VERSION.equals(item.getString("id"))) {
+                        selected = item;
                         break;
                     }
                 }
 
-                if (versionUrl == null) {
-                    throw new Exception("Minecraft version not found.");
+                if (selected == null) {
+                    throw new Exception("Version not found");
                 }
 
-                updateStatus("Downloading version metadata...");
+                byte[] versionData = fetch(
+                    selected.getString("url"));
 
-                byte[] versionBytes = fetch(versionUrl);
-
-                if (expectedSha1 != null && !expectedSha1.isEmpty()) {
-
-                    String actualSha1 = sha1(versionBytes);
-
-                    if (!actualSha1.equalsIgnoreCase(expectedSha1)) {
-                        throw new Exception("Metadata checksum failed.");
-                    }
+                if (!sha1(versionData).equalsIgnoreCase(
+                    selected.getString("sha1"))) {
+                    throw new Exception("Metadata SHA-1 mismatch");
                 }
 
                 JSONObject versionJson =
-                    new JSONObject(new String(versionBytes, "UTF-8"));
+                    new JSONObject(new String(versionData, "UTF-8"));
 
-                if (!VERSION.equals(versionJson.optString("id"))) {
-                    throw new Exception("Unexpected version metadata.");
+                File base = new File(getFilesDir(),
+                    "minecraft/versions/" + VERSION);
+
+                if (!base.exists() && !base.mkdirs()) {
+                    throw new Exception("Cannot create version folder");
                 }
 
-                File directory = new File(
-                    getFilesDir(),
-                    "minecraft/versions/" + VERSION
+                saveBytes(new File(base, VERSION + ".json"),
+                    versionData);
+
+                updateStatus("Downloading Minecraft client...");
+
+                JSONObject client =
+                    versionJson.getJSONObject("downloads")
+                        .getJSONObject("client");
+
+                downloadVerified(
+                    client.getString("url"),
+                    new File(base, "client.jar"),
+                    client.getString("sha1"),
+                    0, 75
                 );
 
-                if (!directory.exists() && !directory.mkdirs()) {
-                    throw new Exception("Could not create version folder.");
+                updateStatus("Downloading asset index...");
+
+                JSONObject assetIndex =
+                    versionJson.getJSONObject("assetIndex");
+
+                File indexFolder = new File(getFilesDir(),
+                    "minecraft/assets/indexes");
+
+                if (!indexFolder.exists() && !indexFolder.mkdirs()) {
+                    throw new Exception("Cannot create index folder");
                 }
 
-                File output = new File(directory, VERSION + ".json");
-
-                try (FileOutputStream stream =
-                         new FileOutputStream(output)) {
-                    stream.write(versionBytes);
-                }
-
-                updateStatus(
-                    "Metadata Ready: " + VERSION +
-                    "\nSHA-1 Verified\nSaved successfully."
+                downloadVerified(
+                    assetIndex.getString("url"),
+                    new File(indexFolder,
+                        assetIndex.getString("id") + ".json"),
+                    assetIndex.getString("sha1"),
+                    75, 100
                 );
 
+                updateStatus("Game files downloaded and verified!");
                 handler.post(() -> {
-                    downloadButton.setText("METADATA READY");
+                    progressBar.setProgress(100);
                     downloadButton.setEnabled(true);
                 });
 
             } catch (Exception e) {
-
                 updateStatus("Download failed: " + e.getMessage());
-
-                handler.post(() -> {
-                    downloadButton.setText("RETRY DOWNLOAD");
-                    downloadButton.setEnabled(true);
-                });
+                handler.post(() ->
+                    downloadButton.setEnabled(true));
             }
         });
     }
 
-    private byte[] fetch(String address) throws Exception {
+    private void downloadVerified(
+        String address,
+        File destination,
+        String expectedSha1,
+        int start,
+        int end
+    ) throws Exception {
 
-        HttpURLConnection connection =
-            (HttpURLConnection) new URL(address).openConnection();
+        File parent = destination.getParentFile();
 
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(20000);
-        connection.setRequestProperty(
-            "User-Agent", "NuvrionLauncher/0.1"
-        );
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new Exception("Cannot create download folder");
+        }
+
+        File temp = new File(destination.getAbsolutePath() + ".part");
+        HttpURLConnection connection = null;
 
         try {
-            int response = connection.getResponseCode();
+            connection = (HttpURLConnection)
+                new URL(address).openConnection();
 
-            if (response != HttpURLConnection.HTTP_OK) {
-                throw new Exception("HTTP error: " + response);
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(30000);
+            connection.connect();
+
+            if (connection.getResponseCode() != 200) {
+                throw new Exception("HTTP " +
+                    connection.getResponseCode());
             }
 
+            long total = connection.getContentLengthLong();
+            long downloaded = 0;
+
             try (InputStream input = connection.getInputStream();
-                 ByteArrayOutputStream output =
-                     new ByteArrayOutputStream()) {
+                 FileOutputStream output = new FileOutputStream(temp)) {
 
                 byte[] buffer = new byte[8192];
                 int count;
 
                 while ((count = input.read(buffer)) != -1) {
                     output.write(buffer, 0, count);
+                    downloaded += count;
+
+                    if (total > 0) {
+                        int progress = start +
+                            (int) ((downloaded * (end - start)) / total);
+
+                        final int value = Math.min(end, progress);
+                        handler.post(() ->
+                            progressBar.setProgress(value));
+                    }
                 }
 
-                return output.toByteArray();
+                output.flush();
             }
+
+            if (!sha1File(temp).equalsIgnoreCase(expectedSha1)) {
+                throw new Exception("SHA-1 verification failed");
+            }
+
+            if (destination.exists() && !destination.delete()) {
+                throw new Exception("Cannot replace old file");
+            }
+
+            if (!temp.renameTo(destination)) {
+                throw new Exception("Cannot save verified file");
+            }
+
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+            if (temp.exists()) {
+                temp.delete();
+            }
+        }
+    }
+
+    private byte[] fetch(String address) throws Exception {
+        HttpURLConnection connection =
+            (HttpURLConnection) new URL(address).openConnection();
+
+        connection.setConnectTimeout(15000);
+        connection.setReadTimeout(30000);
+
+        try (InputStream input = connection.getInputStream();
+             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+
+            byte[] buffer = new byte[8192];
+            int count;
+
+            while ((count = input.read(buffer)) != -1) {
+                output.write(buffer, 0, count);
+            }
+
+            return output.toByteArray();
 
         } finally {
             connection.disconnect();
         }
     }
 
-    private String sha1(byte[] data) throws Exception {
+    private void saveBytes(File file, byte[] data)
+        throws Exception {
 
+        try (FileOutputStream output = new FileOutputStream(file)) {
+            output.write(data);
+        }
+    }
+
+    private String sha1File(File file) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-1");
-        byte[] hash = digest.digest(data);
 
+        try (InputStream input = new java.io.FileInputStream(file)) {
+            byte[] buffer = new byte[8192];
+            int count;
+
+            while ((count = input.read(buffer)) != -1) {
+                digest.update(buffer, 0, count);
+            }
+        }
+
+        return bytesToHex(digest.digest());
+    }
+
+    private String sha1(byte[] data) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-1");
+        return bytesToHex(digest.digest(data));
+    }
+
+    private String bytesToHex(byte[] hash) {
         StringBuilder result = new StringBuilder();
 
         for (byte b : hash) {
